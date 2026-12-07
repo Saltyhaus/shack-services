@@ -14,7 +14,7 @@ sudo apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 echo "== 2/4 files -> $DEST"
 mkdir -p "$DEST"
 stamp=$(date +%Y%m%d%H%M%S)
-for f in shack_services.py shack_askpass_client.py shack_askpass.py service_query.py shack_mode.py \
+for f in shack_services.py radio_tune.py shack_askpass_client.py shack_askpass.py service_query.py shack_mode.py \
          service_monitor_gui.py shack-mode hf_alerts.py hf-alerts.service hf-alerts.env.example \
          test_hf_alerts.py test_hf_row.py test_shack_mode_pat.py \
          service_monitor_launcher.sh test_notifier.py test_shack_mode.py test_setup_row.py install-gtk.sh \

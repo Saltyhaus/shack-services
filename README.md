@@ -115,6 +115,10 @@ The alerts file can use the same ntfy topic as HF Contact alerts. It's root-only
 
 **KX3 and the amp:** the KX3 drives the amp, and 10 W in is close to a kilowatt out. The Tune button stays off until you tick "The amp is in STANDBY". If DN-AUTO Monitor is running, the tune also watches the amp's forward power and unkeys at once if it goes over 50 W. Its status updates every couple of seconds, so it's a backstop, not a replacement for STANDBY. If DN-AUTO Monitor isn't running, the dialog says there's no watchdog.
 
+Only one tune runs on a radio at a time, whoever starts it, and the FT-991A won't tune while Mercury is linked with a station (the tune would cut the link). `--even-if-linked` overrides that from a terminal.
+
+**From HBlinkX's HF Desk:** the TUNE key there asks radio-control-api on this computer, which runs `radio_tune.py ft991a <current frequency> --json`. FT-991A only (no one can check the amp from afar), and off until `/etc/radio-control-api.env` has `RADIO_TUNE=on` and `RADIO_TUNE_SCRIPT=` pointing at this file.
+
 From a terminal, over SSH too:
 
 ```

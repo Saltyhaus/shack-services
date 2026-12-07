@@ -100,11 +100,16 @@ exec "$@" """)
         self.amp = self.tmp / "status.json"
         self._old_amp = rt.AMP_STATUS
         rt.AMP_STATUS = self.amp
+        self._old_lock, self._old_events = rt.LOCK_DIR, rt.HF_EVENTS
+        rt.LOCK_DIR = self.tmp
+        self.events = self.tmp / "events.jsonl"
+        rt.HF_EVENTS = self.events
         self.rig = None
 
     def tearDown(self):
         os.environ["PATH"] = self.old_path
         rt.AMP_STATUS = self._old_amp
+        rt.LOCK_DIR, rt.HF_EVENTS = self._old_lock, self._old_events
         if self.rig:
             self.rig.close()
 
@@ -190,6 +195,38 @@ class FT991A(Env):
         self.assertFalse(self.calls.exists() and "stop" in self.calls.read_text())
 
 
+class Guards(Env):
+    def events_file(self, *ev):
+        self.events.write_text("".join(json.dumps(e) + "\n" for e in ev))
+
+    def test_mercury_link(self):
+        now = time.time()
+        self.events_file({"t": now - 60, "event": "link_up", "who": "guest", "call": "K7SVI"})
+        self.assertEqual(rt.mercury_link(), "K7SVI")
+        self.events_file({"t": now - 60, "event": "link_up", "call": "K7SVI"}, {"t": now - 5, "event": "link_down"})
+        self.assertIsNone(rt.mercury_link())
+        self.events_file({"t": now - 5000, "event": "link_up", "call": "K7SVI"})     # connector died mid-link
+        self.assertIsNone(rt.mercury_link())
+
+    def test_refuses_while_linked(self):
+        self.rig = FakeRig()
+        self.events_file({"t": time.time() - 30, "event": "link_up", "call": "AG7JC-3"})
+        with self.assertRaises(rt.TuneError) as cm:
+            rt.tune("ft991a", 7106500, secs=1, config=self.config("ft991a"))
+        self.assertIn("AG7JC-3", str(cm.exception))
+        self.assertEqual(self.rig.sets(), [])
+
+    def test_one_tune_at_a_time(self):
+        self.rig = FakeRig()
+        with rt.TuneLock("ft991a"):
+            with self.assertRaises(rt.TuneError) as cm:
+                rt.tune("ft991a", 7106500, secs=1, config=self.config("ft991a", listen_port=None))
+        self.assertIn("already running", str(cm.exception))
+        self.assertEqual(self.rig.sets(), [])
+        r = rt.tune("ft991a", 7106500, secs=1, config=self.config("ft991a", listen_port=None))
+        self.assertTrue(r["ok"])                                          # free again after
+
+
 class KX3(Env):
     def test_needs_the_amp_watched(self):
         self.rig = FakeRig(max_w=15, mode="USB")
@@ -241,6 +278,14 @@ class Cli(Env):
         try:
             self.assertEqual(rt.main(["ft991a", "7.1065", "--dry-run"]), 0)
             self.assertEqual(rt.main(["ft991a", "27.185"]), 2)
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(rt.main(["ft991a", "27.185", "--json"]), 2)
+            last = json.loads(buf.getvalue().strip().splitlines()[-1][5:])
+            self.assertFalse(last["ok"])
+            self.assertIn("amateur band", last["error"])
         finally:
             rt.CONFIG = old
 

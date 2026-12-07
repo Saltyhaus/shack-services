@@ -5,6 +5,7 @@ radio-tune: QSY a shack radio and give its tuner a steady low-power carrier.
   radio_tune.py ft991a 7.1065          # MHz, kHz (7106.5) or Hz all work
   radio_tune.py kx3 14.105 --secs 8
   radio_tune.py ft991a 7.1065 --dry-run
+  radio_tune.py ft991a 14.105 --json     # one JSON line at the end (radio-control-api)
 
 What it does, in order:
   1. checks the frequency is inside a US amateur HF/6 m band
@@ -20,11 +21,15 @@ What it does, in order:
      leaves the tune mode (FT-991A data radio), restarts what it stopped --
      even on Ctrl-C, an error or a dropped SSH session
 
+One tune per radio at a time (a lock in /run/lock), and none on the FT-991A
+while Mercury is linked with a station -- the tune would cut the link.
+
 Settings per radio can be changed in ~/.config/shack-services/tune.json, e.g.
   {"kx3": {"device": "plughw:CARD=Device_1,DEV=0", "level": 0.2}}
 """
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -65,6 +70,8 @@ RADIOS = {
     },
 }
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "shack-services" / "tune.json"
+HF_EVENTS = Path(os.environ.get("HF_EVENTS_FILE", Path.home() / "hf_spool" / "events.jsonl"))
+LOCK_DIR = Path(os.environ.get("RADIO_TUNE_LOCK_DIR", "/run/lock"))
 AMP_STATUS = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "dnauto-monitor" / "status.json"
 
 # US amateur allocations, kHz (60 m: the channel span)
@@ -114,6 +121,62 @@ def amp_forward(path=None, now=None, max_age=10):
         return float(d.get("for_w") or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def mercury_link(path=None, now=None, busy_max=1200):
+    """The station Mercury is linked with right now (from mercury-connector's
+    events file), or None. A link_up with no link_down after it, younger
+    than busy_max, counts -- an old one means the connector died mid-link."""
+    try:
+        with open(path or HF_EVENTS, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    now = now or time.time()
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        if e.get("event") == "link_down":
+            return None
+        if e.get("event") == "link_up":
+            t = e.get("t")
+            if isinstance(t, (int, float)) and now - t < busy_max:
+                return e.get("call") or "a station"
+            return None
+    return None
+
+
+class TuneLock:
+    """One tune per radio, whoever asks (Shack Services, a terminal, HF Desk)."""
+
+    def __init__(self, radio, lock_dir=None):
+        self.path = Path(lock_dir or LOCK_DIR) / f"radio-tune-{radio}.lock"
+        self.fd = None
+
+    def __enter__(self):
+        try:
+            self.fd = os.open(self.path, os.O_RDONLY | os.O_CREAT, 0o644)
+        except OSError:
+            self.fd = None                       # can't make the lock file: carry on without it
+            return self
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self.fd)
+            self.fd = None
+            raise TuneError("another tune is already running on this radio") from None
+        return self
+
+    def __exit__(self, *_):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
 
 
 def say(*args, **kw):
@@ -208,7 +271,21 @@ def make_tone(path, secs, hz, level):
 
 
 def tune(radio, hz, secs=10, watts=10, level=None, tone_hz=1500, dry_run=False,
-         amp_watchdog=True, amp_max_w=50, config=None):
+         amp_watchdog=True, amp_max_w=50, config=None, even_if_linked=False, events=None):
+    s = radio_settings(radio, config or CONFIG)
+    if "mercury" in s["units"] and not even_if_linked:
+        who = mercury_link(events)
+        if who:
+            raise TuneError(f"Mercury is linked with {who} right now -- a tune would cut the link. "
+                            "Wait for it to finish.")
+    if dry_run:
+        return _tune(radio, hz, secs, watts, level, tone_hz, dry_run, amp_watchdog, amp_max_w, config)
+    with TuneLock(radio):
+        return _tune(radio, hz, secs, watts, level, tone_hz, dry_run, amp_watchdog, amp_max_w, config)
+
+
+def _tune(radio, hz, secs=10, watts=10, level=None, tone_hz=1500, dry_run=False,
+          amp_watchdog=True, amp_max_w=50, config=None):
     s = radio_settings(radio, config or CONFIG)
     name = s["name"]
     if not in_band(hz):
@@ -354,16 +431,29 @@ def main(argv=None):
                     help="KX3: tune even if DN-AUTO Monitor can't watch the amp")
     ap.add_argument("--amp-max-w", type=float, default=50)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--even-if-linked", action="store_true",
+                    help="FT-991A: tune even though Mercury is linked (cuts the link)")
+    ap.add_argument("--json", action="store_true",
+                    help="end with one JSON line (ok, summary, swr, watts, error) for programs")
     a = ap.parse_args(argv)
+
+    def out(d):
+        if a.json:
+            say("JSON " + json.dumps(d))
     try:
         r = tune(a.radio, parse_freq(a.freq), secs=a.secs, watts=a.watts, level=a.level, tone_hz=a.hz,
                  dry_run=a.dry_run, amp_watchdog=not a.no_amp_watchdog, amp_max_w=a.amp_max_w,
-                 config=CONFIG)
+                 config=CONFIG, even_if_linked=a.even_if_linked)
     except TuneError as e:
         say(f"radio-tune: {e}", file=sys.stderr)
+        out({"ok": False, "error": str(e)})
         return 2
     except KeyboardInterrupt:
+        out({"ok": False, "error": "interrupted"})
         return 130
+    out({"ok": bool(r.get("ok")), "dry_run": bool(r.get("dry_run")), "summary": r.get("summary", ""),
+         "stopped_by": r.get("stopped_by"), "swr": (r.get("swr") or [None])[-1],
+         "watts": (r.get("watts") or [None])[-1]})
     return 0 if r.get("ok") else 1
 
 
