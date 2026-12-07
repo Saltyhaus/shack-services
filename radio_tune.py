@@ -70,6 +70,7 @@ RADIOS = {
     },
 }
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "shack-services" / "tune.json"
+TUNE_LOG = CONFIG.parent / "tune-log.jsonl"         # every finished tune, newest last
 HF_EVENTS = Path(os.environ.get("HF_EVENTS_FILE", Path.home() / "hf_spool" / "events.jsonl"))
 LOCK_DIR = Path(os.environ.get("RADIO_TUNE_LOCK_DIR", "/run/lock"))
 AMP_STATUS = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "dnauto-monitor" / "status.json"
@@ -188,10 +189,10 @@ def say(*args, **kw):
 
 
 class Rig:
-    def __init__(self, addr):
+    def __init__(self, addr, timeout=5):
         host, port = addr.rsplit(":", 1)
         try:
-            self.s = socket.create_connection((host, int(port)), timeout=5)
+            self.s = socket.create_connection((host, int(port)), timeout=timeout)
         except OSError as e:
             raise TuneError(f"can't reach rigctld at {addr}: {e}") from None
         self.f = self.s.makefile("r")
@@ -229,6 +230,92 @@ class Rig:
             return int(self.cmd(f"\\power2mW {level} {hz} {mode}")) / 1000
         except (TuneError, ValueError):
             return level * max_watts
+
+
+def read_radio(radio, config=None, timeout=1.5):
+    """{"hz", "mode", "pb", "tx"} from the radio's rigctld -- what Shack
+    Services shows on its screens. Raises TuneError if rigctld isn't there."""
+    rig = Rig(radio_settings(radio, config)["rigctld"], timeout=timeout)
+    try:
+        hz = int(float(rig.cmd("f")))
+        mode, pb = rig.cmd("m")
+        tx = rig.try_cmd("t", "0") not in ("0", "", "?")
+    except (OSError, ValueError) as e:
+        raise TuneError(f"rigctld: {e}") from None
+    finally:
+        try:
+            rig.s.close()
+        except OSError:
+            pass
+    try:
+        pb = int(pb)
+    except ValueError:
+        pb = 0
+    return {"hz": hz, "mode": mode, "pb": pb, "tx": tx}
+
+
+def parse_meter(line):
+    """(watts, swr) from a keyed progress line, or None."""
+    p = line.split()
+    if "PTT" not in p or "SWR" not in p:
+        return None
+    try:
+        w = float(p[p.index("W") - 1]) if "W" in p else 0.0
+    except (ValueError, IndexError):
+        w = 0.0
+    try:
+        swr = float(p[p.index("SWR") + 1])
+    except (ValueError, IndexError):
+        swr = None
+    return w, swr
+
+
+def record(radio, hz, result, path=None):
+    """Append a finished tune to tune-log.jsonl (Shack Services' memory
+    channels and last-tune line). Never fails the tune."""
+    path = Path(path or TUNE_LOG)
+    loaded = [w for w in result.get("watts", []) if w > 0.5]
+    swrs = [x for x, w in zip(result.get("swr", []), result.get("watts", [])) if w > 0.5]
+    entry = {"t": int(time.time()), "radio": radio, "hz": hz, "ok": bool(result.get("ok")),
+             "swr": swrs[-1] if swrs else None, "watts": loaded[-1] if loaded else None,
+             "by": os.environ.get("RADIO_TUNE_BY", "shack")}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = not path.exists()
+        with open(path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+        if new and os.geteuid() == 0:            # run by radio-control-api: give it to the owner
+            st = path.parent.stat()
+            os.chown(path, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    return entry
+
+
+def tune_memories(radio, path=None, keep=8):
+    """Recent tuned frequencies for one radio, newest first, one per kHz:
+    [{"hz", "swr", "watts", "t"}]."""
+    try:
+        lines = Path(path or TUNE_LOG).read_text().splitlines()[-400:]
+    except OSError:
+        return []
+    out, seen = [], set()
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("radio") != radio or not isinstance(e.get("hz"), int):
+            continue
+        k = round(e["hz"] / 1000)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append({"hz": e["hz"], "swr": e.get("swr"), "watts": e.get("watts"), "t": e.get("t"),
+                    "ok": e.get("ok"), "by": e.get("by")})
+        if len(out) >= keep:
+            break
+    return out
 
 
 def active_units(units):
@@ -409,6 +496,7 @@ def _tune(radio, hz, secs=10, watts=10, level=None, tone_hz=1500, dry_run=False,
                         time.sleep(0.5)
             time.sleep(1)
             say(f"running again: {', '.join(active_units(s['units'])) or 'nothing'}")
+    record(radio, hz, result)
     loaded = [w for w in result["watts"] if w > 0.5]
     swrs = [x for x, w in zip(result["swr"], result["watts"]) if w > 0.5] or result["swr"]
     if loaded:

@@ -104,12 +104,14 @@ exec "$@" """)
         rt.LOCK_DIR = self.tmp
         self.events = self.tmp / "events.jsonl"
         rt.HF_EVENTS = self.events
+        self._old_log = rt.TUNE_LOG
+        rt.TUNE_LOG = self.tmp / "tune-log.jsonl"
         self.rig = None
 
     def tearDown(self):
         os.environ["PATH"] = self.old_path
         rt.AMP_STATUS = self._old_amp
-        rt.LOCK_DIR, rt.HF_EVENTS = self._old_lock, self._old_events
+        rt.LOCK_DIR, rt.HF_EVENTS, rt.TUNE_LOG = self._old_lock, self._old_events, self._old_log
         if self.rig:
             self.rig.close()
 
@@ -225,6 +227,32 @@ class Guards(Env):
         self.assertEqual(self.rig.sets(), [])
         r = rt.tune("ft991a", 7106500, secs=1, config=self.config("ft991a", listen_port=None))
         self.assertTrue(r["ok"])                                          # free again after
+
+
+class Memories(Env):
+    def test_tunes_are_logged_and_remembered(self):
+        self.rig = FakeRig()
+        cfg = self.config("ft991a", listen_port=None)
+        rt.tune("ft991a", 7106500, secs=1.2, config=cfg)
+        rt.tune("ft991a", 14105000, secs=1.2, config=cfg)
+        rt.tune("ft991a", 7106800, secs=1.2, config=cfg)       # same kHz as the first? no: 7106.8
+        mem = rt.tune_memories("ft991a")
+        self.assertEqual([m["hz"] for m in mem], [7106800, 14105000, 7106500])
+        self.assertAlmostEqual(mem[0]["swr"], 1.1)
+        self.assertEqual(rt.tune_memories("kx3"), [])
+
+    def test_one_per_khz(self):
+        log = rt.TUNE_LOG
+        log.write_text("".join(json.dumps({"radio": "ft991a", "hz": hz, "t": i}) + "\n"
+                               for i, hz in enumerate([14105000, 14105200, 7100000])))
+        self.assertEqual([m["hz"] for m in rt.tune_memories("ft991a")], [7100000, 14105200])
+
+    def test_read_radio_and_meter(self):
+        self.rig = FakeRig(freq=7106500, mode="PKTUSB")
+        st = rt.read_radio("ft991a", config=self.config("ft991a"))
+        self.assertEqual(st, {"hz": 7106500, "mode": "PKTUSB", "pb": 3000, "tx": False})
+        self.assertEqual(rt.parse_meter("  PTT 1  ALC 0.2  9.8 W  SWR 1.3"), (9.8, 1.3))
+        self.assertIsNone(rt.parse_meter("stopping mercury"))
 
 
 class KX3(Env):

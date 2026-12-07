@@ -40,6 +40,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
+import console_theme as ct  # noqa: E402
 import radio_tune  # noqa: E402
 import shack_mode  # noqa: E402
 import service_query as sq  # noqa: E402
@@ -198,59 +199,13 @@ DEFAULT_SERVICES = [
     "sdrconnect-server.service",
 ]
 
-# same palette as the Tk window / DN-AUTO Monitor
-BG = "#05080d"
-PANEL_BG = "#0b1220"
-TEAL = "#28e0e0"
-AMBER = "#ffb734"
-GREEN = "#39ff6a"
-RED = "#ff4d4d"
-DIM = "#4a5568"
-WHITE = "#e8edf4"
-BORDER = "#1c2740"
-
-COLORS = ("dim", "green", "red", "amber", "teal")
+# Console theme (graphite), the same look as OffGrid Comms and HBlinkX
+RED = ct.RED
+COLORS = ct.COLORS
 CATEGORY_COLOR = {sq.GOOD: "green", sq.BAD: "red", sq.TRANSITIONING: "amber", sq.STOPPED: "dim"}
 CATEGORY_LABEL = {sq.GOOD: "RUNNING", sq.BAD: "FAILED", sq.TRANSITIONING: "CHANGING", sq.STOPPED: "STOPPED"}
 OWNER_COLOR = {"mercury": "green", "pat": "green", "modem73": "teal", "apps": "amber", "none": "dim", "conflict": "red"}
-
-CSS = f"""
-@define-color accent_color {TEAL};
-@define-color accent_bg_color #129a9a;
-@define-color accent_fg_color #ffffff;
-@define-color window_bg_color {BG};
-@define-color window_fg_color {WHITE};
-@define-color view_bg_color {PANEL_BG};
-@define-color view_fg_color {WHITE};
-@define-color headerbar_bg_color {BG};
-@define-color headerbar_fg_color {WHITE};
-@define-color card_bg_color {PANEL_BG};
-@define-color card_fg_color {WHITE};
-@define-color popover_bg_color {PANEL_BG};
-@define-color dialog_bg_color {PANEL_BG};
-@define-color destructive_bg_color #c62828;
-
-.ssm-title {{ color: {TEAL}; font-family: monospace; font-weight: bold; letter-spacing: 1px; }}
-.mono {{ font-family: monospace; }}
-.dim {{ opacity: 0.7; }}
-.c-dim   {{ color: {DIM}; }}
-.c-green {{ color: {GREEN}; }}
-.c-red   {{ color: {RED}; }}
-.c-amber {{ color: {AMBER}; }}
-.c-teal  {{ color: {TEAL}; }}
-.light {{ min-width: 13px; min-height: 13px; border-radius: 999px; background: {DIM}; }}
-.light.green {{ background: {GREEN}; box-shadow: 0 0 7px {GREEN}; }}
-.light.red   {{ background: {RED};   box-shadow: 0 0 7px {RED}; }}
-.light.amber {{ background: {AMBER}; box-shadow: 0 0 7px {AMBER}; }}
-.light.teal  {{ background: {TEAL};  box-shadow: 0 0 7px {TEAL}; }}
-.radio-card {{ background: {PANEL_BG}; border: 1px solid {BORDER}; border-radius: 12px; padding: 12px 14px; }}
-.owner {{ font-family: monospace; font-weight: bold; font-size: 1.15em; }}
-.banner {{ font-family: monospace; font-weight: bold; font-size: 1.35em; }}
-.mode-btn {{ font-weight: bold; font-family: monospace; }}
-.mode-btn.current {{ background: {TEAL}; color: {BG}; }}
-.svc-name {{ font-family: monospace; font-weight: bold; }}
-textview.log {{ font-family: monospace; font-size: 0.9em; }}
-"""
+CSS = ct.CSS
 
 
 def load_services(path: Path = CONFIG):
@@ -297,6 +252,215 @@ def tint(widget, color):
         widget.remove_css_class("c-" + x)
     if color:
         widget.add_css_class("c-" + color)
+
+
+# ------------------------------------------------------------ console parts
+
+TAG_STATES = ("ghost", "lit-green", "lit-cyan", "lit-amber", "lit-red", "rx", "tx")
+COLOR_TAG = {"green": "lit-green", "teal": "lit-cyan", "amber": "lit-amber", "red": "lit-red", "dim": "ghost"}
+
+
+def freq_text(hz):
+    """14105000 -> '14.105.000' (the radio's own way)."""
+    s = str(int(hz))
+    return f"{s[:-6] or '0'}.{s[-6:-3]}.{s[-3:]}" if len(s) > 6 else f"0.{s.zfill(6)[:3]}.{s.zfill(6)[3:]}"
+
+
+class Tag(Gtk.Label):
+    """A boxed word on a screen: ghost (there but off), plain, lit-*, rx, tx."""
+
+    def __init__(self, text, state="ghost"):
+        super().__init__(label=text)
+        self.add_css_class("ctag")
+        self._state = None
+        self.set_state(state)
+
+    def set_state(self, state, text=None):
+        if text is not None and text != self.get_label():
+            self.set_label(text)
+        if state == self._state:
+            return
+        for x in TAG_STATES:
+            self.remove_css_class(x)
+        if state in TAG_STATES:
+            self.add_css_class(state)
+        self._state = state
+
+    def set_color(self, color):              # so a Tag can stand where a Light was
+        self.set_state(COLOR_TAG.get(color, "ghost"))
+
+
+class Meter(Gtk.Box):
+    """A row of segments with a caption: PWR and SWR while a tune runs."""
+
+    def __init__(self, caption, n=15, over_from=None):
+        super().__init__(spacing=8)
+        cap = Gtk.Label(label=caption, xalign=0)
+        cap.add_css_class("meter-label")
+        self.append(cap)
+        bar = Gtk.Box(spacing=3, homogeneous=True, hexpand=True, valign=Gtk.Align.CENTER)
+        self.segs = []
+        for i in range(n):
+            sg = Gtk.Box()
+            sg.add_css_class("mseg")
+            if over_from is not None and i >= over_from:
+                sg.add_css_class("over")
+            bar.append(sg)
+            self.segs.append(sg)
+        self.append(bar)
+        self.value = Gtk.Label(label="", xalign=1, width_chars=7)
+        self.value.add_css_class("cinfo")
+        self.append(self.value)
+
+    def set(self, lit, text=""):
+        for i, sg in enumerate(self.segs):
+            if i < lit:
+                sg.add_css_class("on")
+            else:
+                sg.remove_css_class("on")
+        self.value.set_label(text)
+
+
+def swr_segments(swr, n=15):
+    """SWR 1.0 .. 3.0 across the meter; past 2.0 is the red part."""
+    if swr is None:
+        return 0
+    return max(1, min(n, round((swr - 1.0) / 2.0 * n) + 1))
+
+
+class RadioScreen(Gtk.Box):
+    """One radio as OffGrid and HBlinkX show it: a bezel, a dark-glass
+    screen with lamps along the top, the frequency as the big readout,
+    and PWR / SWR meters while it tunes."""
+
+    def __init__(self, name):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.add_css_class("rig-bezel")
+        scr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        scr.add_css_class("rig-screen")
+        self.append(scr)
+        self.tags = Gtk.Box(spacing=6)
+        scr.append(self.tags)
+        self.tx = self.tag("TX")
+        self.name = self.tag(name, "plain")
+        self.meters = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
+        self.pwr = Meter("PWR")
+        self.swr = Meter("SWR", over_from=8)
+        self.meters.append(self.pwr)
+        self.meters.append(self.swr)
+        scr.append(self.meters)
+        row = Gtk.Box(spacing=12)
+        self.side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True, valign=Gtk.Align.END)
+        row.append(self.side)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.END)
+        self.freq = Gtk.Label(label="--.---.---", xalign=1)
+        self.freq.add_css_class("readout")
+        self.freq.add_css_class("big")
+        self.freq.add_css_class("off")
+        right.append(self.freq)
+        self.mode = Gtk.Label(label="", xalign=1)
+        self.mode.add_css_class("cinfo")
+        right.append(self.mode)
+        row.append(right)
+        scr.append(row)
+
+    def tag(self, text, state="ghost"):
+        t = Tag(text, state)
+        self.tags.append(t)
+        return t
+
+    def line(self, cls="cinfo"):
+        lab = Gtk.Label(label="", xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
+        for c in cls.split():
+            lab.add_css_class(c)
+        self.side.append(lab)
+        return lab
+
+    def set_radio(self, st, err=None):
+        """st from radio_tune.read_radio(), or None when rigctld isn't there."""
+        if st:
+            self.freq.set_label(freq_text(st["hz"]))
+            self.freq.remove_css_class("off")
+            self.mode.set_label(f"{st['mode']}  ·  PB {st['pb']}" if st.get("pb") else st["mode"])
+        else:
+            self.freq.set_label("--.---.---")
+            self.freq.add_css_class("off")
+            self.mode.set_label("NO CAT" if err else "")
+
+    def set_meter(self, watts, swr, max_w=20):
+        self.meters.set_visible(True)
+        self.pwr.set(max(0, min(15, round(watts / max_w * 15))), f"{watts:.0f} W")
+        self.swr.set(swr_segments(swr), f"{swr:.1f}" if swr is not None else "")
+
+
+def hw(label, cb=None, *classes):
+    b = Gtk.Button(label=label)
+    b.add_css_class("hw")
+    for c in classes:
+        b.add_css_class(c)
+    if cb:
+        b.connect("clicked", lambda _b: cb())
+    return b
+
+
+def caption(text):
+    lab = Gtk.Label(label=f"- {text} -", xalign=0)
+    lab.add_css_class("cap")
+    return lab
+
+
+def section(text):
+    lab = Gtk.Label(label=text, xalign=0, margin_top=4)
+    lab.add_css_class("section")
+    return lab
+
+
+class Lcd(Gtk.Box):
+    """The LCD in the header: how the services are, local and Z time, and an
+    OFF / RX / TX lamp for the station."""
+
+    def __init__(self):
+        super().__init__(spacing=10, valign=Gtk.Align.CENTER)
+        self.add_css_class("lcd")
+        self.state = Gtk.Label(label="CHECKING")
+        self.state.add_css_class("state")
+        self.state.add_css_class("dim")
+        self._state_c = "dim"
+        self.append(self.state)
+        self.append(self._sep())
+        self.clock = Gtk.Label(label="")
+        self.clock.add_css_class("clock")
+        self.append(self.clock)
+        self.append(self._sep())
+        self.lamp = Gtk.Label(label="OFF")
+        self.lamp.add_css_class("lamp")
+        self.append(self.lamp)
+        self.tick()
+
+    def _sep(self):
+        s = Gtk.Box(valign=Gtk.Align.CENTER)
+        s.add_css_class("lsep")
+        return s
+
+    def set_state(self, text, color):
+        self.state.set_label(text)
+        if color != self._state_c:
+            self.state.remove_css_class(self._state_c)
+            self.state.add_css_class(color)
+            self._state_c = color
+
+    def set_lamp(self, what):                   # "off" | "rx" | "tx"
+        self.lamp.set_label(what.upper())
+        for x in ("rx", "tx"):
+            self.lamp.remove_css_class(x)
+        if what in ("rx", "tx"):
+            self.lamp.add_css_class(what)
+
+    def tick(self):
+        import time as _t
+        now = _t.time()
+        self.clock.set_label(f"{_t.strftime('%H:%M', _t.localtime(now))} L · {_t.strftime('%H:%M', _t.gmtime(now))} Z")
+        return True
 
 
 # --------------------------------------------------------------- notifications
@@ -461,9 +625,10 @@ class ShackWindow:
         self.win = win
 
         header = Adw.HeaderBar()
-        title = Gtk.Label(label="SHACK SERVICES")
-        title.add_css_class("ssm-title")
-        header.set_title_widget(title)
+        self.lcd = Lcd()
+        self.lcd.set_tooltip_text("Shack Services: how the services are · local and Z time · the station's OFF / RX / TX lamp")
+        header.set_title_widget(self.lcd)
+        GLib.timeout_add_seconds(1, self.lcd.tick)
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh now")
         refresh.connect("clicked", lambda _b: self.refresh())
         header.pack_start(refresh)
@@ -480,52 +645,48 @@ class ShackWindow:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
                        margin_start=14, margin_end=14, margin_top=10, margin_bottom=12)
 
-        # radio owner (shack-mode)
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        card.add_css_class("radio-card")
-        l1 = Gtk.Box(spacing=8)
-        lab = Gtk.Label(label="FT-991A")
-        lab.add_css_class("dim")
-        lab.add_css_class("heading")
-        l1.append(lab)
-        self.radio_light = Light()
-        l1.append(self.radio_light)
-        self.radio_lbl = Gtk.Label(label="checking…", xalign=0, hexpand=True, wrap=True)
-        self.radio_lbl.add_css_class("owner")
-        l1.append(self.radio_lbl)
-        card.append(l1)
-        self.radio_info = Gtk.Label(label="", xalign=0, wrap=True)
-        self.radio_info.add_css_class("dim")
-        card.append(self.radio_info)
-        btns = Gtk.Box(homogeneous=True)
-        btns.add_css_class("linked")
+        # FT-991A: who has it (shack-mode), its screen, setups and TUNE
+        self.screens, self.setup_btns, self.setup_info, self.setup_busy = {}, {}, {}, set()
+        self.tune_btns, self.last_tune, self.tuning = {}, {}, set()
+        scr = RadioScreen("FT-991A")
+        self.screens["ft991a"] = scr
+        self.radio_light = scr.tag("MERCURY")            # who has the radio, lit by colour
+        self.link_tag = scr.tag("LINK")
+        self.setup_tag = {"ft991a": scr.tag("DATA")}
+        self.msg_tag = scr.tag("MSG 0")
+        self.radio_lbl = scr.line("cinfo hi owner")
+        self.radio_lbl.set_label("CHECKING…")
+        self.radio_info = scr.line()
+        self.setup_info["ft991a"] = scr.line()
+        self.last_tune["ft991a"] = scr.line()
+        page.append(scr)
+
+        use = Gtk.Box(spacing=10)
+        use.append(caption("HF USE"))
+        btns = Gtk.Box(homogeneous=True, hexpand=True)
+        btns.add_css_class("hwswitch")
         self.mode_btns = {}
         for mode in shack_mode.MODES:
-            b = Gtk.Button(label=shack_mode.MODE_LABEL[mode])
-            b.add_css_class("mode-btn")
-            b.connect("clicked", lambda _b, m=mode: self._switch_mode(m))
+            b = hw(shack_mode.MODE_LABEL[mode], lambda m=mode: self._switch_mode(m))
             btns.append(b)
             self.mode_btns[mode] = b
-        card.append(btns)
+        use.append(btns)
+        page.append(use)
+        self._setup_row(page, "ft991a")
 
-        self.setup_btns, self.setup_info, self.setup_busy = {}, {}, set()
-        self.tune_btns = {}
-        self._setup_row(card, "ft991a")
-        self._tune_row(card, "ft991a")
-        page.append(card)
-
-        # KX3: just its data/voice setup
-        kcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        kcard.add_css_class("radio-card")
-        klab = Gtk.Label(label="KX3", xalign=0)
-        klab.add_css_class("dim")
-        klab.add_css_class("heading")
-        kcard.append(klab)
-        self._setup_row(kcard, "kx3")
-        self._tune_row(kcard, "kx3")
-        page.append(kcard)
+        # KX3: its screen, data/voice setup and TUNE (it drives the amp)
+        scr = RadioScreen("KX3")
+        self.screens["kx3"] = scr
+        self.setup_tag["kx3"] = scr.tag("VOICE")
+        self.amp_tag = scr.tag("AMP")
+        self.setup_info["kx3"] = scr.line()
+        self.last_tune["kx3"] = scr.line()
+        scr.set_margin_top(8)
+        page.append(scr)
+        self._setup_row(page, "kx3")
 
         # amplifier, from DN-AUTO Monitor's status file
+        page.append(section("STATION"))
         amp_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         amp_list.add_css_class("boxed-list")
         self.amp_row = Adw.ActionRow(title="AMP  (DN-AUTO)", subtitle="checking…", activatable=True)
@@ -545,9 +706,8 @@ class ShackWindow:
                          else self._open_amp())
         page.append(amp_list)
 
-        # banner
-        self.banner = Gtk.Label(label="checking…", xalign=0.5)
-        self.banner.add_css_class("banner")
+        # how the services are: a line over the list, and the LCD in the header
+        self.banner = section("SERVICES")
         page.append(self.banner)
 
         # services
@@ -558,10 +718,10 @@ class ShackWindow:
         self._build_rows()
 
         hint = Gtk.Label(wrap=True, xalign=0.5,
-                         label="Tap a service for its live log, ⟳ to restart it. MERCURY / PAT / MODEM73 / APPS "
-                               "hand the FT-991A to one program; PAT switches back on its own. QSY + TUNE sets a "
-                               "frequency and gives the tuner a 10 W tone. All ask for your password, every time. "
-                               "Closing the window keeps watching in the background.")
+                         label="Tap a service for its live log, ⟳ to restart it. HF USE hands the FT-991A to one "
+                               "program; PAT switches back on its own. TUNE sets a frequency and gives the tuner a "
+                               "10 W tone. All ask for your password, every time. Closing the window keeps "
+                               "watching in the background.")
         hint.add_css_class("dim")
         hint.add_css_class("caption")
         page.append(hint)
@@ -625,7 +785,16 @@ class ShackWindow:
             except Exception as e:      # never let a /proc hiccup kill the poll
                 print(f"[radio] {e}", flush=True)
                 rs = None
-            GLib.idle_add(self._apply, statuses, rs)
+            cat = {}
+            for radio in SETUP_RADIOS:          # the screens' frequency and TX lamps
+                if radio in self.tuning or radio in self.setup_busy:
+                    continue                    # radio_tune / radio-profile have it
+                try:
+                    cat[radio] = (radio_tune.read_radio(radio), None)
+                except Exception as e:
+                    cat[radio] = (None, str(e))
+            link = radio_tune.mercury_link()
+            GLib.idle_add(self._apply, statuses, rs, cat, link)
         threading.Thread(target=work, daemon=True).start()
 
     def _open_amp(self):
@@ -662,48 +831,30 @@ class ShackWindow:
         color, text = amp_summary()
         self.amp_light.set_color(color)
         self.amp_row.set_subtitle(text)
+        self.amp_tag.set_state(COLOR_TAG.get(color, "ghost"), "AMP ⚠" if color == "red" else "AMP")
         if color == "red":
             self.amp_row.add_css_class("error")
         else:
             self.amp_row.remove_css_class("error")
 
-    def _setup_row(self, card, radio):
-        setup = Gtk.Box(spacing=8)
-        sl = Gtk.Label(label="SETUP")
-        sl.add_css_class("dim")
-        sl.add_css_class("heading")
-        setup.append(sl)
+    def _setup_row(self, page, radio):
+        """- SETUP - DATA | VOICE, then the TUNE key."""
+        row = Gtk.Box(spacing=10)
+        row.append(caption("SETUP"))
         sbtns = Gtk.Box(homogeneous=True, hexpand=True)
-        sbtns.add_css_class("linked")
+        sbtns.add_css_class("hwswitch")
         self.setup_btns[radio] = {}
         for name in SETUPS:
-            b = Gtk.Button(label=name.upper())
-            b.add_css_class("mode-btn")
-            b.connect("clicked", lambda _b, r=radio, n=name: self._setup_clicked(r, n))
+            b = hw(name.upper(), lambda r=radio, n=name: self._setup_clicked(r, n))
             sbtns.append(b)
             self.setup_btns[radio][name] = b
-        setup.append(sbtns)
-        card.append(setup)
-        info = Gtk.Label(label="", xalign=0, wrap=True)
-        info.add_css_class("dim")
-        info.add_css_class("caption")
-        card.append(info)
-        self.setup_info[radio] = info
-
-    def _tune_row(self, card, radio):
-        row = Gtk.Box(spacing=8)
-        tl = Gtk.Label(label="TUNE")
-        tl.add_css_class("dim")
-        tl.add_css_class("heading")
-        row.append(tl)
-        b = Gtk.Button(label="QSY + TUNE…", hexpand=True)
-        b.add_css_class("mode-btn")
-        b.set_tooltip_text("Set a frequency and send a 10 W tone so the tuner can match")
-        b.connect("clicked", lambda _b, r=radio: self._tune_clicked(r))
-        row.append(b)
-        self.tune_btns[radio] = b
-        # SETUP's info line sits under SETUP; TUNE goes below it
-        card.append(row)
+        row.append(sbtns)
+        t = hw("TUNE", lambda r=radio: self._tune_clicked(r))
+        t.set_tooltip_text("Set a frequency and send a 10 W tone so the tuner can match")
+        t.set_size_request(110, -1)
+        row.append(t)
+        self.tune_btns[radio] = t
+        page.append(row)
 
     def _apply_setup(self):
         for radio in SETUP_RADIOS:
@@ -715,13 +866,14 @@ class ShackWindow:
         info = self.setup_info[radio]
         saved, cur, since = profile_state(radio)
         if not os.access(RADIO_PROFILE, os.X_OK):
-            info.set_label("radio-profile isn't installed")
+            info.set_label("RADIO-PROFILE ISN'T INSTALLED")
         elif not saved:
-            info.set_label(f"no setups saved yet -- menu › Save {SETUP_RADIOS[radio]} setup…")
+            info.set_label(f"NO SETUPS SAVED YET -- MENU › SAVE {SETUP_RADIOS[radio]} SETUP…")
         else:
             when = since[11:16] if since and len(since) >= 16 else ""
-            info.set_label(f"radio last set to {cur.upper()}" + (f" at {when}" if when else "")
-                           if cur else "radio setup unknown")
+            info.set_label(f"SET FOR {cur.upper()}" + (f" AT {when}" if when else "")
+                           if cur else "SETUP UNKNOWN")
+        self.setup_tag[radio].set_state("lit-cyan" if cur else "ghost", (cur or "setup").upper())
         for name, b in self.setup_btns[radio].items():
             b.set_sensitive(name in saved and not (radio == "ft991a" and self.switching))
             if name == cur:
@@ -729,7 +881,35 @@ class ShackWindow:
             else:
                 b.remove_css_class("current")
 
-    def _apply(self, statuses, rs):
+    def _apply_screens(self, cat, link):
+        tx = False
+        for radio, (st, err) in cat.items():
+            scr = self.screens[radio]
+            scr.set_radio(st, err)
+            keyed = bool(st and st["tx"])
+            scr.tx.set_state("tx" if keyed else "ghost")
+            tx = tx or keyed
+        tx = tx or bool(self.tuning)
+        if link:
+            self.link_tag.set_state("lit-green", f"LINKED {link}")
+        else:
+            self.link_tag.set_state("ghost", "LINK")
+        self.lcd.set_lamp("tx" if tx else "rx" if link else "off")
+        for radio, lab in self.last_tune.items():
+            mem = radio_tune.tune_memories(radio, keep=1)
+            if mem and radio not in self.tuning:
+                m = mem[0]
+                import time as _t
+                when = (_t.strftime("%H:%M" if _t.time() - m["t"] < 20 * 3600 else "%a %H:%M",
+                                    _t.localtime(m["t"])) if m.get("t") else "")
+                got = f"SWR {m['swr']:.1f}" if m.get("swr") is not None else "no power seen"
+                via = " · HF DESK" if m.get("by") == "hblinkx" else ""
+                mhz = f"{m['hz'] / 1e6:.4f}".rstrip("0").rstrip(".")
+                lab.set_label(f"LAST TUNE {mhz} · {got} · {when}{via}".upper())
+            elif not mem:
+                lab.set_label("")
+
+    def _apply(self, statuses, rs, cat=None, link=None):
         self._polling = False
         self._apply_amp()
         self._apply_hf()
@@ -771,17 +951,18 @@ class ShackWindow:
 
         total = len(self.rows) - len(paused & set(self.rows))
         if bad:
-            self.banner.set_label(f"⚠ {bad} SERVICE{'S' if bad != 1 else ''} DOWN")
-            tint(self.banner, "red")
+            word, color = f"{bad} DOWN", "red"
         elif other:
-            self.banner.set_label(f"◑ {other} NOT RUNNING")
-            tint(self.banner, "amber")
+            word, color = f"{other} NOT RUNNING", "amber"
         elif good == total and total:
-            self.banner.set_label("✓ ALL SYSTEMS GO")
-            tint(self.banner, "green")
+            word, color = "ALL GO", "green"
         else:
-            self.banner.set_label("checking…")
-            tint(self.banner, "dim")
+            word, color = "CHECKING", "dim"
+        self.lcd.set_state(word, color)
+        self.banner.set_label(f"SERVICES  ·  {word}" if color != "dim" else "SERVICES")
+        tint(self.banner, None if color == "green" else color)
+        if cat is not None:
+            self._apply_screens(cat, link)
 
         for action, nid, title, body, urgent in self.notifier.update(
                 {n: s for n, s in statuses.items() if n not in self.busy}, paused,
@@ -803,11 +984,14 @@ class ShackWindow:
             return
         color = OWNER_COLOR.get(rs.owner, "dim")
         self.radio_light.set_color(color)
+        self.radio_light.set_label(shack_mode.MODE_LABEL.get(rs.owner, rs.owner.upper()))
         text = shack_mode.MODE_TEXT.get(rs.owner, rs.owner)
         if rs.owner == "conflict":
             text = f"{text}: {', '.join(rs.owners)}"
-        self.radio_lbl.set_label(text)
-        tint(self.radio_lbl, color)
+        self.radio_lbl.set_label(text.upper())
+        tint(self.radio_lbl, color if color != "dim" else None)
+        n = len(rs.outbox or [])
+        self.msg_tag.set_state("lit-amber" if n else "ghost", f"MSG {n}")
         info = []
         if rs.mode and rs.since:
             info.append(f"since {rs.since:%a %H:%M}")
@@ -817,8 +1001,8 @@ class ShackWindow:
         if rs.apps:
             info.append("open: " + ", ".join(rs.apps))
         if rs.outbox:
-            info.append(f"outbox: {len(rs.outbox)} waiting")
-        self.radio_info.set_label("  ·  ".join(info) or " ")
+            info.append(f"{len(rs.outbox)} to send")
+        self.radio_info.set_label((" · ".join(info) or " ").upper())
         tint(self.radio_info, "amber" if rs.outbox else None)
         for mode, b in self.mode_btns.items():
             b.set_sensitive(True)
@@ -1025,6 +1209,11 @@ class ShackWindow:
         if err:
             self.alert(f"Can't reach the {rname}", f"{err}\n\nIs its rigctld running?")
             return False
+        who = radio_tune.mercury_link() if radio == "ft991a" else None
+        if who:
+            self.alert("Mercury is linked", f"Mercury is linked with {who} right now. A tune stops Mercury and "
+                       "would cut the link -- wait for it to finish.")
+            return False
         s = radio_tune.radio_settings(radio)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -1033,6 +1222,19 @@ class ShackWindow:
         fe.set_text(f"{freq / 1e6:.4f}".rstrip("0").rstrip(".") if freq else "")
         lb.append(fe)
         box.append(lb)
+        # memory channels: the last frequencies this radio was tuned on, with the SWR it got
+        mems = radio_tune.tune_memories(radio)
+        if mems:
+            box.append(caption("MEMORY"))
+            flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4,
+                               column_spacing=6, row_spacing=6, homogeneous=True)
+            for i, m in enumerate(mems, 1):
+                mhz = f"{m['hz'] / 1e6:.4f}".rstrip("0").rstrip(".")
+                swr = f"  ·  {m['swr']:.1f}" if m.get("swr") is not None else ""
+                b = hw(f"CH{i:02d} {mhz}{swr}", lambda t=mhz: fe.set_text(t), "small", "mem-ch")
+                b.set_tooltip_text(f"{mhz} MHz" + (f", SWR {m['swr']:.1f} last time" if swr else ""))
+                flow.append(b)
+            box.append(flow)
         secs_names = ["5 seconds", "10 seconds", "20 seconds"]
         secs = Gtk.DropDown.new_from_strings(secs_names)
         secs.set_selected(1)
@@ -1088,8 +1290,17 @@ class ShackWindow:
 
     def _tune_run(self, radio, hz, secs, no_watchdog=False):
         rname = SETUP_RADIOS[radio]
-        self._setup_start(radio, f"tuning the {rname} on {hz / 1e6:.4f} MHz…")
-        self.tune_btns[radio].set_sensitive(False)
+        self._setup_start(radio, f"TUNING THE {rname} ON {hz / 1e6:.4f} MHZ…")
+        self.tuning.add(radio)
+        scr = self.screens[radio]
+        scr.set_radio({"hz": hz, "mode": "TUNE", "pb": 0, "tx": False})
+        scr.pwr.set(0, "")
+        scr.swr.set(0, "")
+        scr.meters.set_visible(True)
+        t = self.tune_btns[radio]
+        t.set_label("TUNING…")
+        t.add_css_class("keyed")
+        t.set_sensitive(False)
         if radio == "ft991a":
             self.switching = True                          # MERCURY/PAT buttons wait
             for b in self.mode_btns.values():
@@ -1108,17 +1319,36 @@ class ShackWindow:
                 for line in p.stdout:
                     line = line.rstrip()
                     lines.append(line)
-                    GLib.idle_add(self.setup_info[radio].set_label, line.strip()[:120])
+                    GLib.idle_add(self._tune_line, radio, line)
                 code = p.wait(timeout=120)
             except (OSError, subprocess.TimeoutExpired) as e:
                 code, lines = -1, lines + [str(e)]
             GLib.idle_add(self._tune_done, radio, code, lines)
         threading.Thread(target=work, daemon=True).start()
 
+    def _tune_line(self, radio, line):
+        scr = self.screens[radio]
+        got = radio_tune.parse_meter(line)
+        if got:
+            watts, swr = got
+            scr.set_meter(watts, swr)
+            keyed = " PTT 1 " in f" {line} " or watts > 0.5
+            scr.tx.set_state("tx" if keyed else "ghost")
+            self.lcd.set_lamp("tx" if keyed else "off")
+        else:
+            self.setup_info[radio].set_label(line.strip()[:120].upper())
+        return False
+
     def _tune_done(self, radio, code, lines):
         rname = SETUP_RADIOS[radio]
         self._auth_label = ""
-        self.tune_btns[radio].set_sensitive(True)
+        self.tuning.discard(radio)
+        scr = self.screens[radio]
+        scr.tx.set_state("ghost")
+        t = self.tune_btns[radio]
+        t.set_label("TUNE")
+        t.remove_css_class("keyed")
+        t.set_sensitive(True)
         if radio == "ft991a":
             self.switching = False
         self._setup_done(radio)
@@ -1470,6 +1700,7 @@ class ShackApp(Adw.Application):
 
 
 def main():
+    ct.ensure_font()
     return ShackApp().run([sys.argv[0]])
 
 

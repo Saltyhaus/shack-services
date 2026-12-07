@@ -2,16 +2,19 @@
 
 A red/amber/green board for the systemd services a ham shack runs on, plus the switch for which program owns the data radio.
 
-<img src="docs/main.png" alt="Shack Services: radio owner, DATA/VOICE setups, amp status and services" width="480">
+<img src="docs/main.png" alt="Shack Services: the FT-991A and KX3 screens, HF USE and SETUP keys, amp and services" width="480"> <img src="docs/tune.png" alt="Tuning the FT-991A: TX lamp, PWR and SWR meters" width="480">
 
 Built for a station where one radio (here an FT-991A) is shared by Mercury, a Reticulum HF modem (modem73) and WSJT-X/JS8Call, and only one of them can have it at a time.
+
+It wears the same **console** look as [OffGrid Comms](https://github.com/Saltyhaus/offgrid-comms) and HBlinkX: each radio is a dark-glass screen with lamps along the top and its frequency as the big readout, the things you press are hardware keys that light along the top when they're on, and an LCD in the title bar shows how the services are, local and Z time, and an OFF / RX / TX lamp. Quiet until something's wrong.
 
 ## What it does
 
 - **Services**: a light for each unit (running, starting, failed, stopped), how long it's been up, one-tap **restart**, and a **live log** that follows the journal. You get a desktop notification when one fails or stops, and again when it's back. The list is yours to edit.
 - **Who has the radio**: MERCURY | PAT | MODEM73 | APPS. PAT lets Pat answer on Mercury for Winlink peer-to-peer, for a length of time you pick or until a time of day, then hands Mercury back by itself. Switching stops the others, makes sure the radio isn't transmitting, and warns you if HF mail is waiting in the outbox, since it goes out as soon as Mercury starts. This is the `shack-mode` script, which works on its own in a terminal too.
 - **DATA / VOICE setups** for the FT-991A and KX3, through [radio-profile](https://github.com/Saltyhaus/radio-profile). It shows what will change before writing anything.
-- **QSY + TUNE** for each radio: type a frequency, and it sends a 10 W tone for 5-20 s so the antenna tuner can match, showing PTT, ALC, power and SWR as it goes. Power goes back to what it was afterwards. See [Tune](#tune).
+- **Radio screens**: the FT-991A and KX3 frequency and mode, read from rigctld, with lamps for TX, who has the radio (MERCURY / PAT / MODEM73 / APPS), Mercury's link (LINKED and the station, from the connector's events), the DATA/VOICE setup, mail waiting (MSG) and the amp.
+- **TUNE** for each radio: type a frequency or pick a memory channel (the last frequencies tuned, with the SWR each got), and it sends a 10 W tone for 5-20 s so the antenna tuner can match, with PWR and SWR meters on the radio's screen while it runs. Power goes back to what it was afterwards, and the screen keeps a LAST TUNE line. See [Tune](#tune).
 - **AMP row**: band, temperature, power and SWR from [DN-AUTO Monitor](https://github.com/Saltyhaus/dnauto-linux-monitor), when it's running.
 - **HF CONTACT row**: who's called your [HF Contact](https://github.com/Saltyhaus/hf-contact) station in the last 24 hours. Amber means a message came in; green with "on the air with…" means someone's linked right now. Tap it to open your inbox.
 - **One password dialog** for everything that needs sudo, asked every time and never stored.

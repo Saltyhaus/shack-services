@@ -14,7 +14,7 @@ sudo apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 echo "== 2/4 files -> $DEST"
 mkdir -p "$DEST"
 stamp=$(date +%Y%m%d%H%M%S)
-for f in shack_services.py radio_tune.py shack_askpass_client.py shack_askpass.py service_query.py shack_mode.py \
+for f in shack_services.py radio_tune.py console_theme.py shack_askpass_client.py shack_askpass.py service_query.py shack_mode.py \
          service_monitor_gui.py shack-mode hf_alerts.py hf-alerts.service hf-alerts.env.example \
          test_hf_alerts.py test_hf_row.py test_shack_mode_pat.py \
          service_monitor_launcher.sh test_notifier.py test_shack_mode.py test_setup_row.py install-gtk.sh \
@@ -30,6 +30,9 @@ chmod +x "$DEST"/hf_alerts.py "$DEST"/shack_services.py "$DEST"/shack_askpass_cl
 [ -d "$SRC/assets" ] && [ "$SRC" != "$DEST" ] && cp -r "$SRC/assets" "$DEST/"
 rm -rf "$DEST/__pycache__"
 (cd "$DEST" && /usr/bin/python3 -m unittest -q test_notifier test_shack_mode 2>&1 | tail -1)
+# the console look's font (Share Tech Mono, SIL OFL) for this user
+mkdir -p "$HOME/.local/share/fonts"
+cp -p "$SRC/assets/fonts/ShareTechMono-Regular.ttf" "$HOME/.local/share/fonts/" && fc-cache -f "$HOME/.local/share/fonts" >/dev/null 2>&1 || true
 
 echo "== 3/4 launcher"
 mkdir -p "$APPS"
