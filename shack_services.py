@@ -41,6 +41,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 import console_theme as ct  # noqa: E402
+import mercury_status  # noqa: E402
 import radio_tune  # noqa: E402
 import shack_mode  # noqa: E402
 import service_query as sq  # noqa: E402
@@ -298,6 +299,7 @@ class Meter(Gtk.Box):
         cap = Gtk.Label(label=caption, xalign=0)
         cap.add_css_class("meter-label")
         self.append(cap)
+        self.cap = cap
         bar = Gtk.Box(spacing=3, homogeneous=True, hexpand=True, valign=Gtk.Align.CENTER)
         self.segs = []
         for i in range(n):
@@ -596,6 +598,9 @@ class ShackWindow:
         self._auth_label = ""           # what the next password is for
         self._auth_tries = 0
         self.askpass = AskpassServer(self._password_dialog)
+        self.merc = mercury_status.Watch()          # Mercury 1.9.28's live status (read-only)
+        self.channel = None                         # Mercury's busy detector: busy / clear / None
+        mercury_status.start(self.merc)
 
         provider = Gtk.CssProvider()
         try:
@@ -608,6 +613,7 @@ class ShackWindow:
         self._build()
         self.refresh()
         GLib.timeout_add_seconds(REFRESH_S, self._tick)
+        GLib.timeout_add_seconds(1, self._apply_mercury)
 
     def _mtime(self):
         try:
@@ -654,9 +660,25 @@ class ShackWindow:
         self.link_tag = scr.tag("LINK")
         self.setup_tag = {"ft991a": scr.tag("DATA")}
         self.msg_tag = scr.tag("MSG 0")
+        self.hears_tag = scr.tag("STATION HEARS US")      # Mercury 1.9.28: the far station's report of us
+        self.busy_tag = scr.tag("CLEAR")                  # Mercury's busy detector (when it's on)
+        self.busy_tag.set_visible(False)
+        # during a link: how well each end hears the other
+        self.hear_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
+        self.hear_us = Meter("AG7JC HEARS")
+        self.hear_them = Meter("STATION HEARS")
+        self.hear_them.add_css_class("them")
+        for m in (self.hear_us, self.hear_them):
+            m.cap.set_size_request(128, -1)               # both bars start at the same place
+        self.hear_box.append(self.hear_us)
+        self.hear_box.append(self.hear_them)
+        scr.meters.get_parent().insert_child_after(self.hear_box, scr.meters)
         self.radio_lbl = scr.line("cinfo hi owner")
         self.radio_lbl.set_label("CHECKING…")
         self.radio_info = scr.line()
+        self.merc_link = scr.line()                       # speed and ARQ mode while linked
+        self.merc_audio = scr.line()                      # sound card, last TX peak
+        self.merc_warn = scr.line("cinfo")
         self.setup_info["ft991a"] = scr.line()
         self.last_tune["ft991a"] = scr.line()
         page.append(scr)
@@ -794,6 +816,10 @@ class ShackWindow:
                 except Exception as e:
                     cat[radio] = (None, str(e))
             link = radio_tune.mercury_link()
+            try:
+                self.channel = radio_tune.channel_state()
+            except Exception:
+                self.channel = None
             GLib.idle_add(self._apply, statuses, rs, cat, link)
         threading.Thread(target=work, daemon=True).start()
 
@@ -977,6 +1003,63 @@ class ShackWindow:
             else:
                 self.app.withdraw_notification(nid)
         return False
+
+    def _apply_mercury(self):
+        """Every second, from the live status (no I/O here): the HEARS meters and lamp,
+        the link line, the audio line, warnings, and the busy detector's lamp."""
+        v = self.merc.view()
+        ch = self.channel
+        self.busy_tag.set_visible(ch is not None)
+        if ch is not None:
+            self.busy_tag.set_state("lit-amber" if ch == "busy" else "ghost", "BUSY" if ch == "busy" else "CLEAR")
+            self.busy_tag.set_tooltip_text("Mercury's busy detector hears someone on its frequency -- TUNE there waits"
+                                           if ch == "busy" else "Mercury's busy detector: the channel is clear")
+        sync = v.get("ok") and v.get("sync")
+        home = v.get("home") or "AG7JC"
+        peer = v.get("peer") if sync and v.get("peer") else "STATION"
+        self.hear_box.set_visible(bool(sync))
+
+        def lit(snr):                         # -10 .. +20 dB across 15 segments
+            return 0 if snr is None else max(0, min(15, round((snr + 10) / 2)))
+
+        def db(snr):
+            return "--" if snr is None else f"{snr:+.1f} DB"
+        self.hear_us.cap.set_label(f"{home} HEARS")
+        self.hear_them.cap.set_label(f"{peer} HEARS")
+        if sync:
+            self.hear_us.set(lit(v["us"]), db(v["us"]))
+            them = v["them"]
+            self.hear_them.set(lit(them), db(them) if them is not None else (v["them_mode"] or "--"))
+        self.hears_tag.set_state("lit-green" if sync and v["them"] is not None else "ghost", f"{peer} HEARS US")
+        bits = []
+        if sync:
+            if v.get("bps"):
+                bits.append(f"{v['bps']} BPS")
+            if v.get("mode"):
+                bits.append(v["mode"])
+        self.merc_link.set_label(" · ".join(bits))
+        self.merc_link.set_visible(bool(bits))
+        if v.get("ok"):
+            def card(d):
+                return (d or "?").replace("plughw:", "").replace("CARD=", "").replace(",DEV=0", "")
+            a = ["AUDIO FAILED" if not v["audio_ok"] else f"AUDIO {card(v['capture'])}"]
+            if v["playback"] and v["playback"] != v["capture"]:
+                a.append(f"OUT {card(v['playback'])}")
+            if v["tx_peak"] is not None:
+                a.append(f"TX PEAK {v['tx_peak']:.1f} DBFS")
+            if v["tx_gain"] is not None:
+                a.append(f"GAIN {v['tx_gain']:g} DB")
+            self.merc_audio.set_label(" · ".join(a))
+        else:
+            self.merc_audio.set_label("")
+        self.merc_audio.set_visible(bool(v.get("ok")))
+        # warnings: only while Mercury has the radio, or it says nothing useful
+        owner = self.radio.owner if self.radio else None
+        warns = v["warnings"] if owner in ("mercury", "pat", None) else []
+        self.merc_warn.set_label("\n".join(w.upper() for w in warns))
+        self.merc_warn.set_visible(bool(warns))
+        tint(self.merc_warn, "amber" if warns else None)
+        return True
 
     def _apply_radio(self, rs):
         self.radio = rs
@@ -1216,6 +1299,16 @@ class ShackWindow:
             return False
         s = radio_tune.radio_settings(radio)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        anyway = None
+        if radio == "ft991a" and self.channel == "busy":
+            warn = Gtk.Label(wrap=True, xalign=0, label="⚠ CHANNEL BUSY: Mercury's busy detector hears someone on "
+                             f"{freq / 1e6:.4f} MHz. A tone here would key over them. Another frequency is fine."
+                             if freq else "⚠ CHANNEL BUSY: Mercury's busy detector hears someone.")
+            warn.add_css_class("caption")
+            warn.add_css_class("error")
+            box.append(warn)
+            anyway = Gtk.CheckButton(label="Tune here anyway (I can hear it's clear)")
+            box.append(anyway)
         lb = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         lb.add_css_class("boxed-list")
         fe = Adw.EntryRow(title="Frequency, MHz")
@@ -1278,7 +1371,8 @@ class ShackWindow:
                 self.alert("Not an amateur frequency", f"{hz / 1e6:.4f} MHz isn't inside a US amateur band.")
                 return
             n = (5, 10, 20)[secs.get_selected()]
-            self._tune_run(radio, hz, n, no_watchdog=s["amp"] and not watch_ok)
+            self._tune_run(radio, hz, n, no_watchdog=s["amp"] and not watch_ok,
+                           even_if_busy=bool(anyway and anyway.get_active()))
 
         d = self.ask(f"QSY and tune the {rname}?", body,
                      [("no", "Cancel", None), ("yes", "Tune", "destructive" if s["amp"] else "suggested")],
@@ -1288,7 +1382,7 @@ class ShackWindow:
             standby.connect("toggled", lambda c: d.set_response_enabled("yes", c.get_active()))
         return False
 
-    def _tune_run(self, radio, hz, secs, no_watchdog=False):
+    def _tune_run(self, radio, hz, secs, no_watchdog=False, even_if_busy=False):
         rname = SETUP_RADIOS[radio]
         self._setup_start(radio, f"TUNING THE {rname} ON {hz / 1e6:.4f} MHZ…")
         self.tuning.add(radio)
@@ -1310,6 +1404,8 @@ class ShackWindow:
         cmd = [sys.executable, str(HERE / "radio_tune.py"), radio, str(hz), "--secs", str(secs)]
         if no_watchdog:
             cmd.append("--no-amp-watchdog")
+        if even_if_busy:
+            cmd.append("--even-if-busy")
 
         def work():
             lines = []

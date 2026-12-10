@@ -24,6 +24,12 @@ What it does, in order:
 One tune per radio at a time (a lock in /run/lock), and none on the FT-991A
 while Mercury is linked with a station -- the tune would cut the link.
 
+Nor on the frequency Mercury listens on while its channel-busy detector
+([channel] busy_detect = true in mercury.ini, Mercury 1.9.28) says someone
+else is there: the tone would key over them. --even-if-busy when you're at
+the radio and can hear it's fine. Tuning on another frequency isn't held up:
+the detector only hears Mercury's.
+
 Settings per radio can be changed in ~/.config/shack-services/tune.json, e.g.
   {"kx3": {"device": "plughw:CARD=Device_1,DEV=0", "level": 0.2}}
 """
@@ -73,6 +79,9 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "sha
 TUNE_LOG = CONFIG.parent / "tune-log.jsonl"         # every finished tune, newest last
 HF_EVENTS = Path(os.environ.get("HF_EVENTS_FILE", Path.home() / "hf_spool" / "events.jsonl"))
 LOCK_DIR = Path(os.environ.get("RADIO_TUNE_LOCK_DIR", "/run/lock"))
+MERCURY_INI = Path(os.environ.get("MERCURY_INI") or Path.home() / "mercury" / "mercury.ini")
+MERCURY_UNIT = os.environ.get("MERCURY_UNIT", "mercury")
+SAME_CHANNEL_HZ = 3000          # a tune this close to Mercury's frequency is on its channel
 AMP_STATUS = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "dnauto-monitor" / "status.json"
 
 # US amateur allocations, kHz (60 m: the channel span)
@@ -151,6 +160,45 @@ def mercury_link(path=None, now=None, busy_max=1200):
                 return e.get("call") or "a station"
             return None
     return None
+
+
+def busy_detect_on(ini=None):
+    """[channel] busy_detect in mercury.ini (off unless it says true)."""
+    import configparser
+    cp = configparser.ConfigParser(inline_comment_prefixes=(";", "#"), strict=False)
+    try:
+        cp.read(ini or MERCURY_INI)
+        return cp.getboolean("channel", "busy_detect", fallback=False)
+    except (configparser.Error, ValueError, OSError):
+        return False
+
+
+def parse_busy(lines):
+    """'busy' / 'clear' from Mercury's journal lines (oldest first): the last
+    "channel BUSY (" / "channel CLEAR (" since Mercury last started."""
+    state = None
+    for line in lines:
+        if "Initialized (url=" in line or "Publisher started" in line:
+            state = "clear"
+        if "channel BUSY (" in line:
+            state = "busy"
+        elif "channel CLEAR (" in line:
+            state = "clear"
+    return state
+
+
+def channel_state(ini=None, run=subprocess.run):
+    """Mercury's busy detector: 'busy', 'clear', or None when it's off or its
+    journal can't be read (then nothing is held up here)."""
+    if not busy_detect_on(ini):
+        return None
+    try:
+        r = run(["journalctl", "-u", MERCURY_UNIT, "--since", "-12h", "--no-pager", "-o", "cat",
+                 "-g", r"channel (BUSY|CLEAR) \(|Initialized \(url=|Publisher started"],
+                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return parse_busy(r.stdout.splitlines()[-50:])
 
 
 class TuneLock:
@@ -358,13 +406,23 @@ def make_tone(path, secs, hz, level):
 
 
 def tune(radio, hz, secs=10, watts=10, level=None, tone_hz=1500, dry_run=False,
-         amp_watchdog=True, amp_max_w=50, config=None, even_if_linked=False, events=None):
+         amp_watchdog=True, amp_max_w=50, config=None, even_if_linked=False, events=None,
+         even_if_busy=False):
     s = radio_settings(radio, config or CONFIG)
     if "mercury" in s["units"] and not even_if_linked:
         who = mercury_link(events)
         if who:
             raise TuneError(f"Mercury is linked with {who} right now -- a tune would cut the link. "
                             "Wait for it to finish.")
+    if "mercury" in s["units"] and not even_if_busy and channel_state() == "busy":
+        try:
+            now_hz = read_radio(radio, config or CONFIG)["hz"]
+        except Exception:
+            now_hz = None                       # can't tell where Mercury is: assume here
+        if now_hz is None or abs(now_hz - hz) < SAME_CHANNEL_HZ:
+            raise TuneError("The channel is busy -- Mercury's busy detector hears someone on "
+                            f"{(now_hz or hz) / 1e6:.4f} MHz, and the tone would key over them. "
+                            "Wait for a gap (or --even-if-busy if you can hear it's fine).")
     if dry_run:
         return _tune(radio, hz, secs, watts, level, tone_hz, dry_run, amp_watchdog, amp_max_w, config)
     with TuneLock(radio):
@@ -521,6 +579,8 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--even-if-linked", action="store_true",
                     help="FT-991A: tune even though Mercury is linked (cuts the link)")
+    ap.add_argument("--even-if-busy", action="store_true",
+                    help="FT-991A: tune on Mercury's frequency even though its busy detector hears someone")
     ap.add_argument("--json", action="store_true",
                     help="end with one JSON line (ok, summary, swr, watts, error) for programs")
     a = ap.parse_args(argv)
@@ -531,7 +591,7 @@ def main(argv=None):
     try:
         r = tune(a.radio, parse_freq(a.freq), secs=a.secs, watts=a.watts, level=a.level, tone_hz=a.hz,
                  dry_run=a.dry_run, amp_watchdog=not a.no_amp_watchdog, amp_max_w=a.amp_max_w,
-                 config=CONFIG, even_if_linked=a.even_if_linked)
+                 config=CONFIG, even_if_linked=a.even_if_linked, even_if_busy=a.even_if_busy)
     except TuneError as e:
         say(f"radio-tune: {e}", file=sys.stderr)
         out({"ok": False, "error": str(e)})

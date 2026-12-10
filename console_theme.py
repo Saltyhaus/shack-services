@@ -113,6 +113,7 @@ headerbar {{ border-bottom: 1px solid {BORDER}; box-shadow: none; }}
 .mseg.on {{ background: #2FC4E0; box-shadow: 0 0 6px rgba(47,196,224,0.6); }}
 .mseg.over {{ background: #3A1214; }}
 .mseg.over.on {{ background: {RED}; box-shadow: 0 0 6px rgba(255,77,77,0.6); }}
+.them .mseg.on {{ background: {GREEN}; box-shadow: 0 0 6px rgba(51,209,122,0.6); }}
 .meter-label {{ font-family: {MONO}; color: {INFO}; font-size: 0.8em; letter-spacing: 2px; min-width: 34px; }}
 
 /* hardware buttons */

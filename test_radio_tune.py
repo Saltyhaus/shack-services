@@ -106,12 +106,15 @@ exec "$@" """)
         rt.HF_EVENTS = self.events
         self._old_log = rt.TUNE_LOG
         rt.TUNE_LOG = self.tmp / "tune-log.jsonl"
+        self._old_ini = rt.MERCURY_INI
+        rt.MERCURY_INI = self.tmp / "no-mercury.ini"           # never the shack's real one
         self.rig = None
 
     def tearDown(self):
         os.environ["PATH"] = self.old_path
         rt.AMP_STATUS = self._old_amp
         rt.LOCK_DIR, rt.HF_EVENTS, rt.TUNE_LOG = self._old_lock, self._old_events, self._old_log
+        rt.MERCURY_INI = self._old_ini
         if self.rig:
             self.rig.close()
 
@@ -217,6 +220,38 @@ class Guards(Env):
             rt.tune("ft991a", 7106500, secs=1, config=self.config("ft991a"))
         self.assertIn("AG7JC-3", str(cm.exception))
         self.assertEqual(self.rig.sets(), [])
+
+    def test_busy_channel(self):
+        self.rig = FakeRig()
+        here = rt.read_radio("ft991a", self.config("ft991a"))["hz"]
+        cfg = self.config("ft991a", listen_port=None)
+        old = rt.channel_state
+        rt.channel_state = lambda *a, **k: "busy"
+        try:
+            with self.assertRaises(rt.TuneError) as cm:                 # Mercury's own frequency: held
+                rt.tune("ft991a", here + 500, secs=1, config=cfg)
+            self.assertIn("busy", str(cm.exception))
+            self.assertEqual(self.rig.sets(), [])
+            other = 7106500 if abs(here - 7106500) > 10000 else 14105000
+            self.assertTrue(rt.tune("ft991a", other, secs=1, config=cfg)["ok"])   # elsewhere: fine
+            self.assertTrue(rt.tune("ft991a", here, secs=1, config=cfg, even_if_busy=True)["ok"])
+        finally:
+            rt.channel_state = old
+
+    def test_parse_busy_and_detector_off(self):
+        self.assertEqual(rt.parse_busy(["channel BUSY (floor=-40.0 dB)"]), "busy")
+        self.assertEqual(rt.parse_busy(["channel BUSY (floor)", "channel CLEAR (floor)"]), "clear")
+        self.assertEqual(rt.parse_busy(["channel BUSY (floor)", "[websocket] Initialized (url=ws://0.0.0.0:10000)"]), "clear")
+        self.assertIsNone(rt.parse_busy([]))
+        called = []
+        self.assertIsNone(rt.channel_state(run=lambda *a, **k: called.append(a)))   # no mercury.ini: off
+        self.assertEqual(called, [])
+        ini = self.tmp / "mercury.ini"
+        ini.write_text("[channel]\nbusy_detect = true\n")
+
+        class R:
+            stdout = "channel BUSY (floor=-40.0 dB; peak ...)\n"
+        self.assertEqual(rt.channel_state(ini, run=lambda *a, **k: R()), "busy")
 
     def test_one_tune_at_a_time(self):
         self.rig = FakeRig()
