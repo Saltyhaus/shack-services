@@ -608,7 +608,7 @@ class ShackWindow:
         except AttributeError:
             provider.load_from_data(CSS.encode())
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)   # above ~/.config/gtk-4.0/gtk.css, so the app always looks as it chooses
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
         self._build()
         self.refresh()
