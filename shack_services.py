@@ -43,7 +43,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 import console_theme as ct  # noqa: E402
 import mercury_status  # noqa: E402
 import radio_tune  # noqa: E402
-import shack_mode  # noqa: E402
+import shack_mode
+import shack_lineup_client as lineup_client  # noqa: E402
 import service_query as sq  # noqa: E402
 
 APP_ID = "net.ag7jc.ShackServices"
@@ -655,6 +656,12 @@ class ShackWindow:
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh now")
         refresh.connect("clicked", lambda _b: self.refresh())
         header.pack_start(refresh)
+        # the lineup: radio -> (amp) -> tuner -> antenna in one press, through shack-status
+        self.lineup_btn = Gtk.Button(label="LINEUP", tooltip_text="Change lineup: radio, amp, tuner and antenna")
+        self.lineup_btn.add_css_class("hw")
+        self.lineup_btn.connect("clicked", lambda _b: self._lineups_open())
+        header.pack_start(self.lineup_btn)
+        self.lineup_view = None
         menu = Gio.Menu()
         menu.append("Edit service list…", "app.editlist")
         for radio, rname in SETUP_RADIOS.items():
@@ -834,11 +841,104 @@ class ShackWindow:
                     cat[radio] = (None, str(e))
             link = radio_tune.mercury_link()
             try:
+                self.lineup_view = lineup_client.lineups(timeout=3)
+            except lineup_client.LineupError:
+                self.lineup_view = None
+            try:
                 self.channel = radio_tune.channel_state()
             except Exception:
                 self.channel = None
             GLib.idle_add(self._apply, statuses, rs, cat, link)
         threading.Thread(target=work, daemon=True).start()
+
+    def _apply_lineup(self):
+        text, tip = lineup_client.label(self.lineup_view)
+        self.lineup_btn.set_label(text)
+        self.lineup_btn.set_tooltip_text(f"Change lineup -- {tip}" if self.lineup_view else
+                                         "Change lineup (shack-status isn't answering)")
+
+    # ---- lineups (shack_lineup.py in hf_sync, through shack-status's local socket)
+    def _mono(self, text):
+        lbl = Gtk.Label(label=text, xalign=0, wrap=True, selectable=False)
+        lbl.add_css_class("monospace")
+        return lbl
+
+    def _lineups_open(self):
+        def work():
+            try:
+                v = lineup_client.lineups()
+                GLib.idle_add(self._lineups_pick, v)
+            except lineup_client.LineupError as e:
+                GLib.idle_add(self.alert, "Can't read the lineups", str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _lineups_pick(self, v):
+        act = (v.get("active") or {}).get("id")
+        chains = "\n".join(f"{'●' if lu['id'] == act else ' '} {lu['name']}\n    {lineup_client.chain_text(lu)}"
+                           for lu in v["lineups"])
+        body = ("The shack sets the tuner and the KX3; the FT-991A is set here (asks your password). "
+                "The coax switch and the amp's power come back as a list. Edit lineups in HBlinkX, Station.")
+        # a vertical button stack shows the last response on top: add them bottom-up
+        self.ask("Change lineup", body, [("no", "Close", None)] +
+                 [(f"lu:{lu['id']}", ("● " if lu["id"] == act else "") + lu["name"], None) for lu in reversed(v["lineups"])],
+                 lambda rid: rid.startswith("lu:") and self._lineup_plan(rid[3:]), extra=self._mono(chains))
+        return False
+
+    def _lineup_plan(self, lid):
+        def work():
+            try:
+                p = lineup_client.plan(lid)
+                GLib.idle_add(self._lineup_confirm, p)
+            except lineup_client.LineupError as e:
+                GLib.idle_add(self.alert, "Can't plan that lineup", str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _lineup_confirm(self, p):
+        lu, steps = p["lineup"], p["steps"]
+        todo = [s for s in steps if s["kind"] != "already"]
+        head = f"Change to {lu['name']}?" if todo else f"The station is already {lu['name']}"
+        body = lineup_client.chain_text(lu)
+        if lu["radio"] == "ft991a" and self.switching:
+            self.ask(head, body + "\n\nThe FT-991A is being handed over right now -- try again when it's done.",
+                     [("ok", "OK", None)], lambda _r: None, extra=self._mono(lineup_client.steps_text(steps)))
+            return False
+        self.ask(head, body, [("no", "Cancel", None), ("yes", "Change" if todo else "Use it", "suggested")],
+                 lambda rid: rid == "yes" and self._lineup_apply(lu), default="yes",
+                 extra=self._mono(lineup_client.steps_text(steps)))
+        return False
+
+    def _lineup_apply(self, lu):
+        self.lineup_btn.set_sensitive(False)
+        self.lineup_btn.set_label("CHANGING…")
+
+        def work():
+            try:
+                out = lineup_client.apply(lu["id"])
+                GLib.idle_add(self._lineup_applied, lu, out)
+            except lineup_client.LineupError as e:
+                GLib.idle_add(lambda: (self.lineup_btn.set_sensitive(True), self.alert("Lineup not changed", str(e)), False)[-1])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _lineup_applied(self, lu, out):
+        self.lineup_btn.set_sensitive(True)
+        steps = out["steps"]
+        left = [s for s in steps if s["kind"] not in ("already", "done", "local")]
+
+        def rest():
+            if left:
+                self.ask(f"{lu['name']}: left to do", "Do these before you transmit. The coax switch shows on the "
+                         "lineup after the next transmit.", [("ok", "OK", None)], lambda _r: None, default="ok",
+                         extra=self._mono(lineup_client.steps_text(left)))
+            else:
+                self.toast(f"{lu['name']}: all set")
+            self.refresh()
+        if any(s["kind"] == "local" for s in steps) and lu.get("setup"):
+            self._after_setup = rest                 # the FT-991A first (it asks your password), then the list
+            self._setup_start("ft991a", f"lineup {lu['name']}: setting the FT-991A…")
+            self._setup_run("ft991a", lu["setup"])
+        else:
+            rest()
+        return False
 
     def _open_amp(self):
         info = Gio.DesktopAppInfo.new(AMP_DESKTOP_ID)
@@ -957,6 +1057,7 @@ class ShackWindow:
         self._apply_amp()
         self._apply_hf()
         self._apply_setup()
+        self._apply_lineup()
         paused = set()
         if rs is not None:
             self._apply_radio(rs)
@@ -1566,6 +1667,9 @@ class ShackWindow:
             self.toast(f"{rname} set for {name.upper()}")
         else:
             self.alert(f"{rname} not fully set for {name.upper()}", out[-1500:])
+        then, self._after_setup = getattr(self, "_after_setup", None), None
+        if then:
+            then()
         self.refresh()
         return False
 
