@@ -53,23 +53,40 @@ REFRESH_S = 5
 
 # DN-AUTO Monitor writes its state here every couple of seconds (AMP row)
 AMP_STATUS = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "dnauto-monitor" / "status.json"
+# dnauto-monitor.service (the amp's serial reader, in the background) writes the same fields here,
+# whether or not the window is open; the window's own file is the fallback
+AMP_SERVICE = Path(os.environ.get("DNAUTO_STATUS", "/run/dnauto/status.json"))
+
+
+def amp_status_path():
+    """The amp status file to read: the background service's if it's fresh, else the window's."""
+    best, best_t = AMP_STATUS, -1.0
+    for p in (AMP_SERVICE, AMP_STATUS):
+        try:
+            t = float(json.loads(Path(p).read_text()).get("time") or 0)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if t > best_t:
+            best, best_t = p, t
+    return best
 AMP_DESKTOP_ID = "net.ag7jc.DNAutoMonitor.desktop"
 
 
-def amp_summary(path=AMP_STATUS, now=None):
+def amp_summary(path=None, now=None):
     """(light colour, one-line text) for the AMP row, from DN-AUTO Monitor's
     status file. Pure apart from reading the file, so it's testable."""
     import time as _t
     now = now or _t.time()
     try:
-        d = json.loads(Path(path).read_text())
+        d = json.loads(Path(path or amp_status_path()).read_text())
     except (OSError, ValueError):
         return "dim", "DN-AUTO Monitor isn't running -- tap to start it"
     if now - float(d.get("time", 0)) > 10:
         return "dim", "DN-AUTO Monitor isn't running -- tap to start it"
     demo = "  (demo data)" if d.get("demo") else ""
     if not d.get("linked"):
-        return "amber", "no data from the amp -- switched off, or the serial cable?" + demo
+        # the amp only runs when it's used: no data is normally just "off"
+        return "dim", "OFF  ·  no data from the amp (switched off)" + demo
     parts = []
     if d.get("amp_band"):
         parts.append(f"{d['amp_band']} m")

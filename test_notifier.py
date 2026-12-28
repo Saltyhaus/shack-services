@@ -62,7 +62,8 @@ class AmpRowTests(unittest.TestCase):
             self.assertEqual(amp_summary(self._w(d), 101)[0], "green")
             self.assertIn("20 m", amp_summary(self._w(d), 101)[1])
             self.assertEqual(amp_summary(self._w(d), 200)[0], "dim")             # stale file
-            self.assertEqual(amp_summary(self._w(d, linked=False), 101)[0], "amber")
+            c, t = amp_summary(self._w(d, linked=False), 101)                    # off is normal: dim, says OFF
+            self.assertEqual(c, "dim"); self.assertIn("OFF", t)
             c, t = amp_summary(self._w(d, alerts=["MISMATCH"], rig_band="40"), 101)
             self.assertEqual(c, "red")
             self.assertIn("radio on 40 m", t)

@@ -83,6 +83,22 @@ MERCURY_INI = Path(os.environ.get("MERCURY_INI") or Path.home() / "mercury" / "m
 MERCURY_UNIT = os.environ.get("MERCURY_UNIT", "mercury")
 SAME_CHANNEL_HZ = 3000          # a tune this close to Mercury's frequency is on its channel
 AMP_STATUS = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "dnauto-monitor" / "status.json"
+# dnauto-monitor.service (the amp's serial reader, in the background) writes the same fields here,
+# whether or not the window is open; the window's own file is the fallback
+AMP_SERVICE = Path(os.environ.get("DNAUTO_STATUS", "/run/dnauto/status.json"))
+
+
+def amp_status_path():
+    """The amp status file to read: the background service's if it's fresh, else the window's."""
+    best, best_t = AMP_STATUS, -1.0
+    for p in (AMP_SERVICE, AMP_STATUS):
+        try:
+            t = float(json.loads(Path(p).read_text()).get("time") or 0)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if t > best_t:
+            best, best_t = p, t
+    return best
 
 # US amateur allocations, kHz (60 m: the channel span)
 BANDS = [(1800, 2000), (3500, 4000), (5330.5, 5406.5), (7000, 7300), (10100, 10150), (14000, 14350),
@@ -122,7 +138,7 @@ def in_band(hz):
 def amp_forward(path=None, now=None, max_age=10):
     """Amp forward watts from DN-AUTO Monitor, or None if it isn't live."""
     try:
-        d = json.loads(Path(path or AMP_STATUS).read_text())
+        d = json.loads(Path(path or amp_status_path()).read_text())
     except (OSError, ValueError):
         return None
     if (now or time.time()) - float(d.get("time", 0)) > max_age or not d.get("linked"):

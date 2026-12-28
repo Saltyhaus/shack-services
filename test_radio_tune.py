@@ -98,8 +98,9 @@ exec "$@" """)
         os.environ["PATH"] = f"{self.bin}:{self.old_path}"
         os.environ.pop("SUDO_ASKPASS", None)
         self.amp = self.tmp / "status.json"
-        self._old_amp = rt.AMP_STATUS
+        self._old_amp, self._old_svc = rt.AMP_STATUS, rt.AMP_SERVICE
         rt.AMP_STATUS = self.amp
+        rt.AMP_SERVICE = self.tmp / "service-status.json"        # never the shack's real one
         self._old_lock, self._old_events = rt.LOCK_DIR, rt.HF_EVENTS
         rt.LOCK_DIR = self.tmp
         self.events = self.tmp / "events.jsonl"
@@ -112,7 +113,7 @@ exec "$@" """)
 
     def tearDown(self):
         os.environ["PATH"] = self.old_path
-        rt.AMP_STATUS = self._old_amp
+        rt.AMP_STATUS, rt.AMP_SERVICE = self._old_amp, self._old_svc
         rt.LOCK_DIR, rt.HF_EVENTS, rt.TUNE_LOG = self._old_lock, self._old_events, self._old_log
         rt.MERCURY_INI = self._old_ini
         if self.rig:
@@ -351,6 +352,29 @@ class Cli(Env):
             self.assertIn("amateur band", last["error"])
         finally:
             rt.CONFIG = old
+
+
+class AmpFile(unittest.TestCase):
+    """The amp watchdog reads dnauto-monitor.service's file, with the window's as the fallback."""
+
+    def setUp(self):
+        import tempfile
+        self.d = Path(tempfile.mkdtemp())
+        self.old = rt.AMP_STATUS, rt.AMP_SERVICE
+        rt.AMP_STATUS, rt.AMP_SERVICE = self.d / "window.json", self.d / "service.json"
+
+    def tearDown(self):
+        rt.AMP_STATUS, rt.AMP_SERVICE = self.old
+
+    def test_service_first_window_as_fallback(self):
+        now = time.time()
+        rt.AMP_SERVICE.write_text(json.dumps({"service": True, "time": now, "linked": True, "for_w": 600}))
+        rt.AMP_STATUS.write_text(json.dumps({"time": now - 30, "linked": True, "for_w": 0}))
+        self.assertEqual(rt.amp_status_path(), rt.AMP_SERVICE)
+        self.assertEqual(rt.amp_forward(), 600.0)                 # the window closed: still seen
+        rt.AMP_SERVICE.unlink()
+        self.assertEqual(rt.amp_status_path(), rt.AMP_STATUS)
+        self.assertIsNone(rt.amp_forward())                       # the window's file is stale
 
 
 if __name__ == "__main__":
