@@ -997,7 +997,33 @@ class ShackWindow:
         t.set_size_request(110, -1)
         row.append(t)
         self.tune_btns[radio] = t
+        # the tuner in MANUAL: press its TUNE, then key 10 W within 30 s (through shack-status)
+        a = hw("ATU", lambda _b=None: self._atu_tune())
+        a.set_tooltip_text("Tuner in MANUAL: press its TUNE, then key a 10 W carrier within 30 s "
+                           "(the tuner holds the amp in bypass while it tunes)")
+        row.append(a)
+        self.atu_btns = getattr(self, "atu_btns", []) + [a]
         page.append(row)
+
+    def _atu_tune(self):
+        for b in self.atu_btns:
+            b.set_sensitive(False); b.set_label("WAIT…")
+        self.toast("Tuner TUNE: key a 10 W carrier now (30 s)")
+
+        def work():
+            try:
+                r = lineup_client.request("POST", "/tuner/press", {"wait_s": 30}, timeout=70)
+                msg = r.get("summary") or "done"
+            except lineup_client.LineupError as e:
+                msg = str(e)
+            GLib.idle_add(done, msg)
+
+        def done(msg):
+            for b in self.atu_btns:
+                b.set_sensitive(True); b.set_label("ATU")
+            self.toast(f"Tuner: {msg}")
+            return False
+        threading.Thread(target=work, daemon=True).start()
 
     def _apply_setup(self):
         for radio in SETUP_RADIOS:
